@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CSV 折线图查看器</title>
+<script src="./echarts.min.js"></script>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: #fff; color: #222; }
+  main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 48px; }
+  h1 { font-size: 22px; margin: 8px 0 16px; }
+  #drop { border: 1px dashed #bbb; border-radius: 8px; padding: 14px; background: #fafafa; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  #drop.over { border-color: #4a90d9; background: #eef5fc; }
+  select, button { font: inherit; padding: 4px 8px; }
+  #meta { color: #666; font-size: 13px; margin: 10px 0 4px; }
+  #err { color: #c00; white-space: pre-wrap; margin: 8px 0; }
+  #warn { color: #a60; margin: 8px 0; }
+  .cfg { display: flex; gap: 24px; flex-wrap: wrap; margin: 12px 0; align-items: flex-start; }
+  .cfg > div { min-width: 220px; }
+  .cfg h3 { font-size: 14px; margin: 0 0 6px; }
+  #cols { display: flex; flex-wrap: wrap; gap: 6px 16px; max-width: 900px; }
+  #cols label { font-size: 13px; user-select: none; white-space: nowrap; }
+  #cols .ops { width: 100%; display: flex; gap: 8px; }
+  #cols .ops button { font-size: 12px; padding: 2px 8px; }
+  #chart { width: 100%; height: 560px; }
+  details { margin: 12px 0; border: 1px solid #eee; border-radius: 8px; padding: 8px 12px; }
+  summary { cursor: pointer; font-size: 14px; }
+  #preview { overflow: auto; max-height: 320px; margin-top: 8px; }
+  #preview table { border-collapse: collapse; font-size: 12px; }
+  #preview th, #preview td { border: 1px solid #ddd; padding: 3px 8px; white-space: nowrap; }
+  #preview th { background: #f5f5f5; position: sticky; top: 0; }
+  footer { color: #999; font-size: 12px; margin-top: 24px; }
+  @media (max-width: 720px) { #chart { height: 380px; } main { padding: 12px; } }
+</style>
+</head>
+<body>
+<main>
+<h1>📈 CSV 折线图查看器</h1>
+<div id="drop">
+  <input type="file" id="file" accept=".csv,text/csv">
+  <label>文件编码
+    <select id="enc">
+      <option value="自动">自动</option>
+      <option>utf-8</option><option>gbk</option><option>gb18030</option>
+      <option>big5</option><option>utf-16</option><option>latin-1</option>
+    </select>
+  </label>
+  <span style="color:#888;font-size:13px">或将 CSV 拖拽到此处</span>
+</div>
+<div id="meta"></div>
+<div id="err"></div>
+<div id="warn"></div>
+<details id="previewBox" hidden>
+  <summary>📄 数据预览（点击展开）</summary>
+  <div id="preview"></div>
+  <button id="more" hidden>加载更多（+100 行）</button>
+</details>
+<div class="cfg" id="cfg" hidden>
+  <div>
+    <h3>X 轴（选 None 则用索引）</h3>
+    <select id="xsel"></select>
+  </div>
+  <div style="flex:1">
+    <h3>Y 轴（多选）</h3>
+    <div id="cols"></div>
+  </div>
+</div>
+<div id="chart"></div>
+<footer>纯前端静态版：CSV 仅在浏览器内解析，不上传任何服务器。图表 Apache ECharts 6。</footer>
+</main>
+<script>
+"use strict";
+// 与 Streamlit 版 app.py 保持一致的编码策略：utf-8 兼容 BOM；gb18030 是 GBK/GB2312 超集；
+// latin-1 兜底永不失败；utf-16 仅在 BOM 或前 64 字节含 NUL 时参与盲试。
+const CHAIN = ["utf-8", "gb18030", "big5", "latin1"];
+const MAX_PLOT_POINTS = 50000;
+const LS_KEY = "csv-liner-chart.sel";
+
+let header = null, rows = null, numericIdx = [], chart = null, previewRows = 100;
+let fileName = "", fileBuf = null;
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function decode(buf, enc) {
+  if (enc !== "自动") return [new TextDecoder(enc).decode(buf), enc];
+  const u8 = new Uint8Array(buf);
+  let chain = CHAIN;
+  if ((u8[0] === 0xff && u8[1] === 0xfe) || (u8[0] === 0xfe && u8[1] === 0xff) || u8.slice(0, 64).includes(0))
+    chain = ["utf-16", ...CHAIN];
+  for (const e of chain) {
+    try { return [new TextDecoder(e, { fatal: true }).decode(buf), e]; } catch (_) {}
+  }
+  return [new TextDecoder("latin1").decode(buf), "latin-1"];
+}
+
+// 引号感知 CSV 解析：支持 "" 转义、CRLF、跳过空行
+function parseCSV(text) {
+  const out = []; let row = [], cur = "", inQ = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inQ) {
+      if (c === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else inQ = false; }
+      else cur += c;
+    } else if (c === '"') inQ = true;
+    else if (c === ",") { row.push(cur); cur = ""; }
+    else if (c === "\n") { row.push(cur); if (row.some(v => v !== "")) out.push(row); row = []; cur = ""; }
+    else if (c !== "\r") cur += c;
+  }
+  if (cur !== "" || row.length) { row.push(cur); if (row.some(v => v !== "")) out.push(row); }
+  return out;
+}
+
+function detectNumeric() {
+  const idx = [];
+  for (let j = 0; j < header.length; j++) {
+    let ok = true, seen = 0;
+    for (let i = 1; i < rows.length; i++) {
+      const v = rows[i][j];
+      if (v === "" || v == null) continue;
+      if (!isFinite(Number(v))) { ok = false; break; }
+      seen++;
+    }
+    if (ok && seen) idx.push(j);
+  }
+  return idx;
+}
+
+function xKind(j) {
+  if (j < 0) return "value";
+  let num = true, date = true, seen = 0;
+  for (let i = 1; i < rows.length && seen < 500; i++) {
+    const v = rows[i][j];
+    if (v === "" || v == null) continue;
+    seen++;
+    if (!isFinite(Number(v))) num = false;
+    if (!/[-/:]/.test(v) || isNaN(Date.parse(v))) date = false;
+    if (!num && !date) break;
+  }
+  if (!seen) return "category";
+  if (num) return "value";
+  if (date) return "time";
+  return "category";
+}
+
+function xValue(v, kind, i) {
+  if (kind === "time") { const t = Date.parse(v); return isNaN(t) ? null : t; }
+  if (kind === "value") { const n = Number(v); return v === "" || isNaN(n) ? null : n; }
+  return v === "" ? null : v;
+}
+
+// 选择按文件名记忆：同一文件刷新后恢复，换文件回到默认（前 3 个数值列）
+function savedSel() {
+  try { return JSON.parse(localStorage.getItem(LS_KEY + ":" + fileName)) || {}; } catch (_) { return {}; }
+}
+function saveSel() {
+  localStorage.setItem(LS_KEY + ":" + fileName, JSON.stringify({ x: $("xsel").value, ys: checkedYs(), enc: $("enc").value }));
+}
+function checkedYs() { return [...document.querySelectorAll("#cols input:checked")].map(i => +i.value); }
+
+function renderPreview() {
+  const n = Math.min(previewRows, rows.length - 1);
+  let html = "<table><thead><tr>" + header.map(h => `<th>${esc(h)}</th>`).join("") + "</tr></thead><tbody>";
+  for (let i = 1; i <= n; i++) html += "<tr>" + rows[i].map(v => `<td>${esc(v)}</td>`).join("") + "</tr>";
+  $("preview").innerHTML = html + "</tbody></table>";
+  $("more").hidden = n >= rows.length - 1;
+}
+
+function render() {
+  const ys = checkedYs();
+  $("warn").textContent = ys.length ? "" : "请至少选择一列 Y 轴数据";
+  if (!ys.length || !rows) { chart && chart.clear(); return; }
+  const xj = $("xsel").value === "None" ? -1 : header.indexOf($("xsel").value);
+  const kind = xKind(xj);
+  let data = rows.slice(1), stride = 1;
+  if (data.length > MAX_PLOT_POINTS) {
+    stride = Math.ceil(data.length / MAX_PLOT_POINTS);
+    data = data.filter((_, i) => i % stride === 0);
+    $("meta").textContent += ` · 每 ${stride} 行取 1 点降采样至 ${data.length.toLocaleString()} 点`;
+  }
+  const series = ys.map(j => ({
+    name: header[j], type: "line", showSymbol: false, sampling: "lttb", connectNulls: false,
+    data: data.map((r, i) => [xj < 0 ? i : xValue(r[xj], kind, i), r[j] === "" || r[j] == null || !isFinite(Number(r[j])) ? null : Number(r[j])]),
+  }));
+  chart.setOption({
+    animation: false,
+    title: { text: "折线图：" + ys.map(j => header[j]).join(", "), left: 8, top: 4, textStyle: { fontSize: 14 } },
+    tooltip: { trigger: "axis", axisPointer: { type: "cross" }, confine: true },
+    legend: { top: 30, type: "scroll" },
+    grid: { left: 64, right: 32, top: 64, bottom: 76 },
+    xAxis: { type: kind, name: xj < 0 ? "index" : header[xj], nameLocation: "middle", nameGap: 28 },
+    yAxis: { type: "value", name: "值", scale: true },
+    dataZoom: [{ type: "inside" }, { type: "slider", height: 22, bottom: 12 }],
+    toolbox: { right: 12, feature: { saveAsImage: { name: fileName.replace(/\.csv$/i, "") || "chart" }, restore: {} } },
+    series,
+  }, true);
+  saveSel();
+}
+
+function buildControls() {
+  const saved = savedSel();
+  $("xsel").innerHTML = ["None", ...header].map(c => `<option${c === saved.x ? " selected" : ""}>${esc(c)}</option>`).join("");
+  if (!$("xsel").value) $("xsel").value = "None";
+  const defYs = saved.ys && saved.ys.length ? saved.ys.filter(j => numericIdx.includes(j)) : numericIdx.slice(0, 3);
+  $("cols").innerHTML =
+    `<span class="ops"><button id="all">全选</button><button id="none">清空</button></span>` +
+    numericIdx.map(j => `<label><input type="checkbox" value="${j}"${defYs.includes(j) ? " checked" : ""}> ${esc(header[j])}</label>`).join("");
+  $("cols").querySelectorAll("input").forEach(i => i.addEventListener("change", render));
+  $("all").onclick = () => { $("cols").querySelectorAll("input").forEach(i => i.checked = true); render(); };
+  $("none").onclick = () => { $("cols").querySelectorAll("input").forEach(i => i.checked = false); render(); };
+  $("xsel").onchange = render;
+  $("cfg").hidden = false;
+}
+
+async function loadFile(f) {
+  fileName = f.name; fileBuf = await f.arrayBuffer();
+  $("err").textContent = ""; $("warn").textContent = "";
+  const t0 = performance.now();
+  let text, used;
+  try { [text, used] = decode(fileBuf, $("enc").value); }
+  catch (e) { $("err").textContent = "无法解码文件：请在上方手动选择其他编码（如 GBK / UTF-16）后重试。"; return; }
+  let all;
+  try { all = parseCSV(text); } catch (e) { $("err").textContent = "CSV 格式解析失败：" + e.message; return; }
+  if (!all.length) { $("err").textContent = "文件为空，或没有可解析的数据。"; return; }
+  header = all[0]; rows = all;
+  if (rows.length < 2) { $("err").textContent = "文件只有表头，没有数据行。"; return; }
+  previewRows = 100;
+  numericIdx = detectNumeric();
+  $("meta").textContent = `${fileName} · ${(rows.length - 1).toLocaleString()} 行 · 编码 ${used} · 解析 ${Math.round(performance.now() - t0)}ms`;
+  $("previewBox").hidden = false; renderPreview();
+  buildControls();
+  if (!chart) { chart = echarts.init($("chart")); window.addEventListener("resize", () => chart.resize()); }
+  render();
+  window.__readyMs = Math.round(performance.now() - t0);
+}
+
+$("file").addEventListener("change", e => { const f = e.target.files[0]; if (f) loadFile(f); });
+$("enc").addEventListener("change", () => { if (fileBuf) loadFile({ name: fileName, arrayBuffer: async () => fileBuf }); });
+$("more").addEventListener("click", () => { previewRows += 100; renderPreview(); });
+const dz = $("drop");
+["dragenter", "dragover"].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove("over"); }));
+dz.addEventListener("drop", e => { const f = e.dataTransfer.files[0]; if (f) loadFile(f); });
+</script>
+</body>
+</html>
