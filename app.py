@@ -131,7 +131,9 @@ fig.update_layout(
     title=f"折线图：{', '.join(y_sel)}",
     xaxis_title=x_name,
     yaxis_title="值",
-    hovermode="x unified",
+    # 不用 "x unified"：Streamlit 1.32 内置 plotly.js 的 unified hover 实测每次悬停
+    # 卡 6 秒（与点数无关，5k 点同样卡）；"x" 模式同样显示各曲线同 x 的值，仅 0.09 秒。
+    hovermode="x",
     template="plotly_white",
 )
 st.plotly_chart(fig, use_container_width=True)
