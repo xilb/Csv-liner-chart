@@ -1,6 +1,7 @@
 streamlit==1.32.0
 plotly==5.20.0
-pandas==2.2.0# streamlit 1.32.0 声明 pyarrow>=7.0 无上限：新版 pyarrow(>=21) 要求 numpy>=2，
+pandas==2.2.0
+# streamlit 1.32.0 声明 pyarrow>=7.0 无上限：新版 pyarrow(>=21) 要求 numpy>=2，
 # 与 streamlit 的 numpy<2 冲突，导致 st.dataframe 抛 ImportError。锁定兼容组合。
 numpy==1.26.4
 pyarrow==15.0.2
