@@ -15,6 +15,8 @@ CsvPlotter 是一款高效、易用的 CSV 数据折线图绘制工具。它能�
 ## 部署
 
 GitHub Pages：main 分支 `/docs` 目录，push 后自动发布，无需服务器、无休眠与限流。
+图表引擎多源加载：npmmirror → staticfile → 本地 vendored 兜底（实测国内 CDN 0.1~4s，
+直连 github.io 仅 ~14KB/s；离线或海外时本地副本兜底）。
 
 ## Streamlit 版（旧）
 

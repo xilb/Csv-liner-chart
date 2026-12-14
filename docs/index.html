@@ -4,7 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CSV 折线图查看器</title>
-<script src="./echarts.min.js"></script>
 <style>
   :root { color-scheme: light; }
   * { box-sizing: border-box; }
@@ -77,6 +76,34 @@
 const CHAIN = ["utf-8", "gb18030", "big5", "latin1"];
 const MAX_PLOT_POINTS = 50000;
 const LS_KEY = "csv-liner-chart.sel";
+
+// ECharts 多源加载：实测本网络直连 github.io 仅 ~14KB/s（gzip 373KB 需 27s），
+// 而 npmmirror 0.1s、staticfile 4s；故国内 CDN 优先、本地 vendored 兜底（离线/海外可用）。
+const ECHARTS_SOURCES = location.protocol === "file:"
+  ? ["./echarts.min.js"]
+  : ["https://registry.npmmirror.com/echarts/6.1.0/files/dist/echarts.min.js",
+     "https://cdn.staticfile.org/echarts/6.1.0/echarts.min.js",
+     "./echarts.min.js"];
+let echartsPromise = null;
+function loadScript(src, timeoutMs) {
+  return new Promise((res, rej) => {
+    const s = document.createElement("script");
+    s.src = src;
+    const t = setTimeout(() => { s.remove(); rej(new Error("timeout " + src)); }, timeoutMs);
+    s.onload = () => { clearTimeout(t); window.echarts ? res(src) : rej(new Error("no echarts " + src)); };
+    s.onerror = () => { clearTimeout(t); s.remove(); rej(new Error("error " + src)); };
+    document.head.appendChild(s);
+  });
+}
+function ensureECharts() {
+  if (!echartsPromise) echartsPromise = (async () => {
+    for (const src of ECHARTS_SOURCES) {
+      try { return await loadScript(src, src.startsWith(".") ? 120000 : 6000); } catch (_) {}
+    }
+    throw new Error("图表引擎加载失败：请检查网络后刷新");
+  })();
+  return echartsPromise;
+}
 
 let header = null, rows = null, numericIdx = [], chart = null, previewRows = 100;
 let fileName = "", fileBuf = null;
@@ -228,9 +255,12 @@ async function loadFile(f) {
   if (rows.length < 2) { $("err").textContent = "文件只有表头，没有数据行。"; return; }
   previewRows = 100;
   numericIdx = detectNumeric();
-  $("meta").textContent = `${fileName} · ${(rows.length - 1).toLocaleString()} 行 · 编码 ${used} · 解析 ${Math.round(performance.now() - t0)}ms`;
+  const baseMeta = `${fileName} · ${(rows.length - 1).toLocaleString()} 行 · 编码 ${used} · 解析 ${Math.round(performance.now() - t0)}ms`;
+  $("meta").textContent = baseMeta + " · 图表引擎加载中…";
   $("previewBox").hidden = false; renderPreview();
   buildControls();
+  try { await ensureECharts(); } catch (e) { $("err").textContent = e.message; return; }
+  $("meta").textContent = baseMeta;
   if (!chart) { chart = echarts.init($("chart")); window.addEventListener("resize", () => chart.resize()); }
   render();
   window.__readyMs = Math.round(performance.now() - t0);
